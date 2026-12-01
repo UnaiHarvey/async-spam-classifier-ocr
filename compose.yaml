@@ -1,0 +1,136 @@
+services:
+  mariadb:
+    image: mariadb:11
+    environment:
+      MARIADB_ROOT_PASSWORD: root
+      MARIADB_DATABASE: inbox
+    ports:
+      - "3306:3306"
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  backend:
+    profiles: [prod]
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    ports:
+      - "8000:8000"
+    env_file: .env
+    depends_on:
+      mariadb:
+        condition: service_healthy
+
+  backend-dev:
+    profiles: [dev]
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    ports:
+      - "8000:8000"
+    env_file: .env
+    volumes:
+      - ./backend/src:/app/src
+    command: uvicorn src.main:app --host 0.0.0.0 --port 8000 --reload
+    networks:
+      default:
+        aliases:
+          - backend
+    depends_on:
+      mariadb:
+        condition: service_healthy
+
+  inference-api:
+    profiles: [prod]
+    build:
+      context: ./inference
+      dockerfile: Dockerfile
+    ports:
+      - "8001:8001"
+    env_file: .env
+    volumes:
+      - ./models/ocr:/models/ocr
+    depends_on:
+      redis:
+        condition: service_healthy
+
+  inference-api-dev:
+    profiles: [dev]
+    build:
+      context: ./inference
+      dockerfile: Dockerfile
+    ports:
+      - "8001:8001"
+    env_file: .env
+    volumes:
+      - ./inference/src:/app/src
+      - ./models/ocr:/models/ocr
+    command: uvicorn src.main:app --host 0.0.0.0 --port 8001 --reload
+    networks:
+      default:
+        aliases:
+          - inference-api
+    depends_on:
+      redis:
+        condition: service_healthy
+
+  inference-worker:
+    profiles: [prod]
+    build:
+      context: ./inference
+      dockerfile: Dockerfile.worker
+    env_file: .env
+    volumes:
+      - hf_cache:/models/spam
+      - ./models/ocr:/models/ocr
+    depends_on:
+      redis:
+        condition: service_healthy
+
+  inference-worker-dev:
+    profiles: [dev]
+    build:
+      context: ./inference
+      dockerfile: Dockerfile.worker
+    env_file: .env
+    volumes:
+      - ./inference/src:/app/src
+      - hf_cache:/models/spam
+      - ./models/ocr:/models/ocr
+    command: >
+      watchmedo auto-restart
+        --directory=/app/src
+        --pattern="*.py"
+        --recursive
+        -- celery -A src.tasks worker --loglevel=info --pool=threads --concurrency=1
+    depends_on:
+      redis:
+        condition: service_healthy
+
+  frontend:
+    profiles: [prod]
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    ports:
+      - "80:80"
+    volumes:
+      - ./models/ocr:/usr/share/nginx/models/ocr
+    depends_on:
+      - backend
+
+volumes:
+  hf_cache:
